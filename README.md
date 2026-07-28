@@ -16,8 +16,10 @@
 
 ```text
 用户问题
-  -> 调用 OpenAI
+  -> 流式调用 OpenAI
+  -> 文本增量立即输出，工具参数增量持续拼接
   -> 模型决定是否调用工具
+
   -> Python 执行工具
   -> 将工具结果回填给模型
   -> 再次调用 OpenAI
@@ -70,67 +72,40 @@ python -m pip install -r requirements.txt
 
 ## 运行
 
-每次命令只执行一个问题：
+程序默认启用流式输出，只提供两种运行方式。
+
+### 1. 直接输出结果
+
+控制台只显示模型实时生成的答案：
 
 ```sh
-python agent.py "现在几点？"
-python agent.py "请计算 (123 + 456) * 2"
-python agent.py "搜索 Python 3.14 的主要变化"
+python agent.py "请计算 (123 + 456) * 2，并解释计算过程"
 ```
 
-指定模型：
+### 2. 将详细流程写入日志
+
+控制台仍然只显示流式答案；完整流程写入 `agent.log`：
 
 ```sh
-python agent.py --model gpt-4o-mini "计算 2 ** 10"
+python agent.py --log-file agent.log "请计算 (123 + 456) * 2，并解释计算过程"
 ```
 
-限制最大 Agent 步数：
+日志文件包含：
 
-```sh
-python agent.py --max-steps 4 "现在几点，再计算 25 * 16"
-```
+1. 每一步发送给 OpenAI 的完整 `messages`。
+2. 每个流式 Chunk 的完整 `payload`。
+3. 每个文本、推理和工具参数增量，以及增量拼接后的当前状态。
+4. 组装前的 `text_parts`、`partial_tool_calls` 和最终完整 assistant message。
 
-关闭过程日志，只显示最终答案：
+4. 流结束原因及重组后的文本长度、工具调用数量。
+5. 模型要求调用的工具名和参数。
+6. Python 工具的执行结果。
+7. Agent 是否已经生成最终答案。
 
-```sh
-python agent.py --quiet "计算 100 / 4"
-```
 
 
-## 日志说明
+每条日志都包含时间、级别、源码文件、行号和函数名。日志不会记录 `OPENAI_API_KEY`，但会包含用户问题、模型回答和工具结果，因此不要对不可信人员公开日志文件。
 
-默认情况下，每条日志都会带上源码文件名、行号和函数名，例如：
-
-```text
-2026-07-27 15:00:00,000 | INFO | agent.py:164 | run_agent() | OpenAI raw response:
-```
-
-程序会输出以下可观测信息：
-
-1. 当前 Agent 步数。
-
-2. 本次发送给 OpenAI 的完整 `messages`。
-3. OpenAI SDK 返回的原始响应。
-4. 模型要求调用的工具名和参数。
-5. Python 工具的执行结果。
-6. Agent 是否已经生成最终答案。
-
-示意流程：
-
-```text
-Agent step 1
-OpenAI request messages: user question
-OpenAI raw response: assistant requests calculate(...)
-Tool call: calculate
-Tool result: 1694
-
-Agent step 2
-OpenAI request messages: question + tool call + tool result
-OpenAI raw response: assistant final answer
-Answer: 结果是 1694
-```
-
-日志不会输出 `OPENAI_API_KEY`，但会包含用户问题、模型回答和工具结果。处理敏感数据时应使用 `--quiet`，或者进一步调整日志策略。
 
 ## 核心实现解析
 
@@ -165,15 +140,23 @@ TOOL_FUNCTIONS = {
 `run_agent()` 是项目核心。它维护一个 `messages` 列表，并在每一步调用：
 
 ```python
-client.chat.completions.create(
+stream = client.chat.completions.create(
     model=model,
     messages=messages,
     tools=TOOL_SCHEMAS,
     tool_choice="auto",
+    stream=True,
 )
+
+for chunk in stream:
+    # 立即输出 delta.content；按 index 拼接 delta.tool_calls
+    ...
 ```
 
-如果响应中没有 `tool_calls`，模型的文本就是最终答案。如果存在 `tool_calls`，程序执行工具，并追加一条 `role="tool"` 的消息：
+`stream_message()` 负责将文本片段拼成完整回答，并将被拆开的工具名和 JSON 参数按 `index` 拼成完整 `tool_calls`。这样既能实时显示文本，又能继续把完整 assistant 消息写回历史。
+
+如果重组后的消息没有 `tool_calls`，模型文本就是最终答案。如果存在 `tool_calls`，程序执行工具，并追加一条 `role="tool"` 的消息：
+
 
 ```python
 {
@@ -193,7 +176,12 @@ client.chat.completions.create(
 
 模型可能持续或重复调用工具。`max_steps` 给循环设置明确上限，避免程序无限运行。默认最多执行 8 轮。
 
+### 6. 流式工具参数为什么需要累积
+
+Chat Completions 不仅会拆分文本，也可能把一个工具调用的名称和 JSON 参数拆成多个 `delta.tool_calls`。`stream_message()` 使用工具调用的 `index` 建立缓冲区，持续拼接 `function.name` 和 `function.arguments`，等流结束后再生成完整 `tool_calls`。这样可以避免执行残缺 JSON，也能正确处理同一轮中的多个工具调用。
+
 ## 如何添加新工具
+
 
 以新增天气工具为例：
 
@@ -219,10 +207,10 @@ Schema 名称、注册表名称和函数参数必须保持一致。
 本项目刻意保持教学性质，没有实现：
 
 
-1. 流式输出
-2. 多轮对话历史
-3. 上下文压缩
-4. 并行工具调用
+1. 多轮对话历史
+2. 上下文压缩
+3. 并行工具调用
+
 
 这些能力很重要，但不属于理解 Agent 最小循环所必需的部分。
 

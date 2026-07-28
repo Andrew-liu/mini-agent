@@ -138,7 +138,141 @@ def _assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> str:
+def stream_message(
+    client: OpenAI,
+    model: str,
+    messages: list[dict[str, Any]],
+    on_text: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """消费 Chat Completions 流，并组装完整 assistant 消息。
+
+    文本增量会立即交给 ``on_text``；工具调用参数则按 ``index`` 累积，
+    因为一个 JSON 参数可能被模型拆成多个流式片段。
+    """
+    stream = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        tools=TOOL_SCHEMAS,
+        tool_choice="auto",
+        stream=True,
+    )
+
+    text_parts: list[str] = []
+    partial_tool_calls: dict[int, dict[str, Any]] = {}
+    chunk_number = 0
+
+    for chunk in stream:
+        chunk_number += 1
+        payload = _response_dict(chunk)
+        logging.debug(
+            "Stream chunk #%d payload:\n%s",
+            chunk_number,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
+
+        choices = payload.get("choices") or []
+
+
+        if not choices:
+            logging.debug("Stream chunk #%d: no choices, skipped", chunk_number)
+            continue
+
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        text = delta.get("content")
+        reasoning = delta.get("reasoning_content")
+        if reasoning:
+            logging.debug("Stream chunk #%d reasoning delta: %r", chunk_number, reasoning)
+        if text:
+            text_parts.append(text)
+            logging.debug(
+                "Stream chunk #%d text delta: %r -> text so far: %r",
+                chunk_number,
+                text,
+                "".join(text_parts),
+            )
+            if on_text:
+                on_text(text)
+
+
+        for tool_delta in delta.get("tool_calls") or []:
+            index = int(tool_delta.get("index", 0))
+            call = partial_tool_calls.setdefault(
+                index,
+                {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                },
+            )
+            if tool_delta.get("id"):
+                call["id"] = tool_delta["id"]
+            if tool_delta.get("type"):
+                call["type"] = tool_delta["type"]
+
+            function_delta = tool_delta.get("function") or {}
+            name_part = function_delta.get("name") or ""
+            arguments_part = function_delta.get("arguments") or ""
+            if name_part:
+                call["function"]["name"] += name_part
+            if arguments_part:
+                call["function"]["arguments"] += arguments_part
+
+            logging.debug(
+                "Stream chunk #%d tool delta[%d]: id=%r name_part=%r "
+                "arguments_part=%r -> accumulated=%s",
+                chunk_number,
+                index,
+                tool_delta.get("id"),
+                name_part,
+                arguments_part,
+                json.dumps(call, ensure_ascii=False),
+            )
+
+        if choice.get("finish_reason"):
+
+            logging.info("OpenAI stream finished: reason=%s", choice["finish_reason"])
+
+    logging.debug(
+        "Stream assembly source: text_parts=%s partial_tool_calls=%s",
+        json.dumps(text_parts, ensure_ascii=False),
+        json.dumps(partial_tool_calls, ensure_ascii=False),
+    )
+    tool_calls = [partial_tool_calls[index] for index in sorted(partial_tool_calls)]
+
+    for index, tool_call in enumerate(tool_calls):
+        if not tool_call["id"]:
+            tool_call["id"] = f"tool_call_{index}"
+
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(text_parts) or None,
+    }
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+
+    # 每轮流结束后只记录一次完整消息，便于观察文本和工具调用的最终形态。
+    logging.info(
+        "OpenAI stream message:\n%s",
+        json.dumps(message, ensure_ascii=False, indent=2),
+    )
+    logging.info(
+        "OpenAI stream assembled: text_chars=%d tool_calls=%d",
+        len(message.get("content") or ""),
+        len(tool_calls),
+    )
+
+    return message
+
+
+def run_agent(
+    question: str,
+    client: OpenAI,
+    model: str,
+    max_steps: int = 8,
+    on_text: Callable[[str], None] | None = None,
+) -> str:
+
     """运行最小 Agent 循环，直到模型返回普通文本或达到最大步数。"""
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -149,26 +283,9 @@ def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> 
         logging.info("========== Agent step %d/%d ==========", step, max_steps)
         logging.info("OpenAI request messages:\n%s", json.dumps(messages, ensure_ascii=False, indent=2))
 
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=TOOL_SCHEMAS,
-            tool_choice="auto",
-        )
-
-        # 官方 SDK 返回对象，部分兼容接口则可能返回 JSON 字符串，统一转为字典。
-        payload = _response_dict(response)
-        logging.info(
-            "OpenAI raw response:\n%s",
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
-
-        try:
-            message = payload["choices"][0]["message"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("接口响应缺少 choices[0].message，可能不兼容 OpenAI 格式") from exc
-
+        message = stream_message(client, model, messages, on_text=on_text)
         messages.append(_assistant_message(message))
+
         tool_calls = message.get("tool_calls") or []
 
         if not tool_calls:
@@ -196,21 +313,46 @@ def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> 
 
     raise RuntimeError(f"Agent 在 {max_steps} 步内没有完成任务")
 
+def configure_logging(log_file: str | None) -> None:
+    """默认关闭过程日志；指定路径时将完整 DEBUG 流程写入文件。"""
+    log_format = (
+        "%(asctime)s | %(levelname)s | %(filename)s:%(lineno)d "
+        "| %(funcName)s() | %(message)s"
+    )
+    if log_file:
+        handler = logging.FileHandler(log_file, encoding="utf-8")
+        handler.setFormatter(logging.Formatter(log_format))
+        logging.basicConfig(level=logging.DEBUG, handlers=[handler], force=True)
+        # 只保留本项目的 DEBUG 组装过程，屏蔽 OpenAI/httpx 的 TCP、TLS 噪声。
+        for logger_name in ("openai", "httpx", "httpcore"):
+            logging.getLogger(logger_name).setLevel(logging.WARNING)
+        logging.info("Detailed process logging enabled: %s", log_file)
+
+    else:
+        logging.basicConfig(
+            level=logging.CRITICAL + 1,
+            handlers=[logging.NullHandler()],
+            force=True,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Minimal educational OpenAI agent")
+
     parser.add_argument("question", nargs="+", help="本次运行要回答的问题")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
     parser.add_argument("--max-steps", type=int, default=8)
-    parser.add_argument("--quiet", action="store_true", help="关闭过程日志，只输出答案")
+    parser.add_argument(
+        "--log-file",
+        metavar="PATH",
+        help="将完整 Agent 流程和每轮重组后的消息写入指定日志文件",
+
+    )
     args = parser.parse_args()
 
-    logging.basicConfig(
-        level=logging.WARNING if args.quiet else logging.INFO,
-        format=(
-            "%(asctime)s | %(levelname)s | %(filename)s:%(lineno)d "
-            "| %(funcName)s() | %(message)s"
-        ),
-    )
+    configure_logging(args.log_file)
+
+
 
 
     if not os.getenv("OPENAI_API_KEY"):
@@ -222,8 +364,25 @@ def main() -> None:
         api_key=os.environ["OPENAI_API_KEY"],
         base_url=os.getenv("OPENAI_BASE_URL") or None,
     )
-    answer = run_agent(" ".join(args.question), client, args.model, args.max_steps)
-    print(f"\nAnswer: {answer}")
+
+    streamed = False
+
+    def write_text(delta: str) -> None:
+        nonlocal streamed
+        if not streamed:
+            print("\nAssistant: ", end="", flush=True)
+            streamed = True
+        print(delta, end="", flush=True)
+
+    answer = run_agent(
+        " ".join(args.question),
+        client,
+        args.model,
+        args.max_steps,
+        on_text=write_text,
+    )
+    print() if streamed else print(f"\nAssistant: {answer}")
+
 
 if __name__ == "__main__":
     main()
