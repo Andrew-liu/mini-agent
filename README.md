@@ -70,67 +70,49 @@ python -m pip install -r requirements.txt
 
 ## 运行
 
-每次命令只执行一个问题：
+默认在上下文估算超过 4000 Token 时自动压缩。下面用存在前后依赖的两次计算稳定地产生多轮工具历史，并把完整过程写入 `compression.log`：
 
 ```sh
-python agent.py "现在几点？"
-python agent.py "请计算 (123 + 456) * 2"
-python agent.py "搜索 Python 3.14 的主要变化"
+python agent.py --compact-threshold 100 --keep-recent 2 --log-file compression.log "严格按顺序完成：先计算 123+456；拿到结果后再计算该结果*2；拿到第二次结果后立即给最终答案，不再调用工具。"
 ```
 
-指定模型：
+对照测试时，将阈值设为 `0` 禁用压缩，并写入另一个日志：
 
 ```sh
-python agent.py --model gpt-4o-mini "计算 2 ** 10"
+python agent.py --compact-threshold 0 --log-file no-compression.log "严格按顺序完成：先计算 123+456；拿到结果后再计算该结果*2；拿到第二次结果后立即给最终答案，不再调用工具。"
 ```
-
-限制最大 Agent 步数：
-
-```sh
-python agent.py --max-steps 4 "现在几点，再计算 25 * 16"
-```
-
-关闭过程日志，只显示最终答案：
-
-```sh
-python agent.py --quiet "计算 100 / 4"
-```
-
 
 ## 日志说明
 
-默认情况下，每条日志都会带上源码文件名、行号和函数名，例如：
+传入 `--log-file` 后，每条日志都会带上完整源码路径、调用行号和函数名，例如：
 
 ```text
-2026-07-27 15:00:00,000 | INFO | agent.py:164 | run_agent() | OpenAI raw response:
+2026-07-29 15:00:00,000 | INFO | D:\UGit\mini-agent\agent.py:295 | run_agent() | Context size: estimated_tokens=180 threshold=100 messages=4
 ```
 
-程序会输出以下可观测信息：
 
-1. 当前 Agent 步数。
-
-2. 本次发送给 OpenAI 的完整 `messages`。
-3. OpenAI SDK 返回的原始响应。
-4. 模型要求调用的工具名和参数。
-5. Python 工具的执行结果。
-6. Agent 是否已经生成最终答案。
-
-示意流程：
+检查压缩时重点搜索以下日志：
 
 ```text
-Agent step 1
-OpenAI request messages: user question
-OpenAI raw response: assistant requests calculate(...)
-Tool call: calculate
-Tool result: 1694
-
-Agent step 2
-OpenAI request messages: question + tool call + tool result
-OpenAI raw response: assistant final answer
-Answer: 结果是 1694
+Context compaction skipped: ...
+Context compacting: estimated_tokens=... summarize=... keep=...
+Context compacted: estimated_tokens=... -> ... | messages=... -> ... | summary_chars=...
+Context summary:
+Step outcome: step=... tool_calls=... answer_chars=...
+Agent exhausted: steps=... compactions=... tool_calls=...
 ```
 
-日志不会输出 `OPENAI_API_KEY`，但会包含用户问题、模型回答和工具结果。处理敏感数据时应使用 `--quiet`，或者进一步调整日志策略。
+`Context compacted` 是压缩前后的直接对照，`Context summary` 可检查旧工具结果是否被摘要保留。每轮随后记录的 `OpenAI request messages` 则是模型实际收到的压缩后上下文。
+
+`Agent 在 8 步内没有完成任务` 不表示程序连续 8 次没有收到接口响应，而表示模型在每一步都返回了 `tool_calls`，始终没有返回不含工具调用的最终答案。此时先检查：
+
+1. `compactions=0`：阈值未触发，或当前历史仍是不可拆分的完整工具调用组。
+2. `Context summary`：用户目标、关键工具结果和“接下来应直接回答”是否仍被保留。
+3. 每条 `Step outcome` 和 `Tool call`：模型是否重复调用同一个工具。
+4. 最后一条 `Agent exhausted`：确认总压缩次数、工具调用次数及最终上下文大小。
+
+日志不会输出 `OPENAI_API_KEY`，但会包含用户问题、模型回答和工具结果。处理敏感数据时不要传入 `--log-file`，或在使用后删除日志。
+
 
 ## 核心实现解析
 
@@ -155,7 +137,9 @@ Answer: 结果是 1694
 TOOL_FUNCTIONS = {
     "get_current_time": get_current_time,
     "calculate": calculate,
+    "web_search": web_search,
 }
+
 ```
 
 模型返回 `calculate` 时，程序通过这个字典找到并执行真正的 Python 函数。
@@ -193,7 +177,22 @@ client.chat.completions.create(
 
 模型可能持续或重复调用工具。`max_steps` 给循环设置明确上限，避免程序无限运行。默认最多执行 8 轮。
 
+### 6. 上下文压缩如何工作
+
+每轮请求模型前，`estimate_tokens()` 使用 JSON 字符数除以 4 粗略估算上下文大小。超过 `--compact-threshold` 后：
+
+1. 始终保留原始 system prompt 和用户最初任务。
+2. 把较旧的完整消息组格式化为可读文本。
+3. 发起一次不带工具的独立模型调用，让模型生成摘要。
+4. 将摘要合并进 system prompt。
+5. 原样保留最近 `--keep-recent` 条消息，再继续 Agent Loop。
+
+如果切分点落在 `role="tool"` 上，代码会向前移动到对应的 assistant `tool_calls`，避免破坏 OpenAI 要求的工具调用与工具结果配对。压缩失败时不会中断主任务，而是继续使用原始历史。
+
+这里的 Token 数只是教学用近似值，不等同于模型 tokenizer 的精确计数。当前项目每次运行只处理一个用户问题，因此压缩主要作用于单次任务中不断增长的多轮工具调用历史。
+
 ## 如何添加新工具
+
 
 以新增天气工具为例：
 
@@ -221,8 +220,8 @@ Schema 名称、注册表名称和函数参数必须保持一致。
 
 1. 流式输出
 2. 多轮对话历史
-3. 上下文压缩
-4. 并行工具调用
+3. 并行工具调用
+
 
 这些能力很重要，但不属于理解 Agent 最小循环所必需的部分。
 

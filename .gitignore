@@ -4,5 +4,4 @@ __pycache__/
 .env
 .env.example
 load-env.ps1
-
-
+*.log
