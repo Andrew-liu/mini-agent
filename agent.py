@@ -138,14 +138,28 @@ def _assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> str:
-    """运行最小 Agent 循环，直到模型返回普通文本或达到最大步数。"""
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": question},
-    ]
+def run_agent(
+    question: str,
+    client: OpenAI,
+    model: str,
+    max_steps: int = 8,
+    messages: list[dict[str, Any]] | None = None,
+) -> str:
+    """完成一个用户轮次；传入同一个 messages 即可保留多轮对话历史。"""
+    if messages is None:
+        messages = []
+    if not messages:
+        messages.append({"role": "system", "content": SYSTEM_PROMPT})
+
+    messages.append({"role": "user", "content": question})
+    logging.info(
+        "User turn started: question=%s history_messages=%d",
+        question,
+        len(messages),
+    )
 
     for step in range(1, max_steps + 1):
+
         logging.info("========== Agent step %d/%d ==========", step, max_steps)
         logging.info("OpenAI request messages:\n%s", json.dumps(messages, ensure_ascii=False, indent=2))
 
@@ -173,8 +187,13 @@ def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> 
 
         if not tool_calls:
             answer = message.get("content") or ""
-            logging.info("Agent finished without another tool call.")
+            logging.info(
+                "User turn finished: answer=%s history_messages=%d",
+                answer,
+                len(messages),
+            )
             return answer
+
 
         for tool_call in tool_calls:
             name = tool_call["function"]["name"]
@@ -196,22 +215,101 @@ def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> 
 
     raise RuntimeError(f"Agent 在 {max_steps} 步内没有完成任务")
 
+
+def configure_logging(log_file: str | None) -> None:
+    """将完整执行过程写入 UTF-8 日志；未指定文件时关闭过程日志。"""
+    if not log_file:
+        logging.basicConfig(
+            level=logging.CRITICAL + 1,
+            handlers=[logging.NullHandler()],
+            force=True,
+        )
+        return
+
+    log_format = (
+        "%(asctime)s | %(levelname)s | %(pathname)s:%(lineno)d "
+        "| %(funcName)s() | %(message)s"
+    )
+    handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    handler.setFormatter(logging.Formatter(log_format))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+    # 屏蔽依赖库的网络调试噪声，只保留 Agent 执行过程。
+    for logger_name in ("openai", "httpx", "httpcore"):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+    logging.info("Process logging enabled: %s", os.path.abspath(log_file))
+
+
+def interactive_loop(client: OpenAI, model: str, max_steps: int) -> None:
+    """复用同一个 messages 列表进行进程内多轮对话。"""
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT}
+    ]
+    logging.info("Interactive session started")
+    print("多轮对话模式：输入 /reset 清空历史，输入 quit 或 exit 退出。")
+
+    while True:
+        try:
+            question = input("\nYou: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            logging.info("Interactive session ended by user")
+            print("\nBye")
+            return
+
+        if not question:
+            continue
+        if question.lower() in {"quit", "exit"}:
+            logging.info("Interactive session ended by command")
+            print("Bye")
+            return
+        if question.lower() == "/reset":
+            messages[:] = [{"role": "system", "content": SYSTEM_PROMPT}]
+            logging.info("Conversation history reset")
+            print("Assistant: 对话历史已清空。")
+            continue
+
+        history_length = len(messages)
+        try:
+            answer = run_agent(
+                question,
+                client,
+                model,
+                max_steps,
+                messages=messages,
+            )
+        except KeyboardInterrupt:
+            del messages[history_length:]
+            logging.info("Interactive session interrupted; current turn was rolled back")
+            print("\nBye")
+            return
+        except Exception as exc:
+            # 失败轮次可能留下未配对的工具消息，回滚后才能安全继续对话。
+            del messages[history_length:]
+            logging.exception("User turn failed and was rolled back")
+            print(f"Assistant error: {exc}")
+            continue
+
+        print(f"Assistant: {answer}")
+
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Minimal educational OpenAI agent")
-    parser.add_argument("question", nargs="+", help="本次运行要回答的问题")
+    parser.add_argument(
+        "question",
+        nargs="*",
+        help="单次运行要回答的问题；省略时进入多轮对话模式",
+    )
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
     parser.add_argument("--max-steps", type=int, default=8)
-    parser.add_argument("--quiet", action="store_true", help="关闭过程日志，只输出答案")
+    parser.add_argument(
+        "--log-file",
+        metavar="PATH",
+        help="将完整 Agent 执行过程追加写入指定日志文件",
+    )
     args = parser.parse_args()
 
-    logging.basicConfig(
-        level=logging.WARNING if args.quiet else logging.INFO,
-        format=(
-            "%(asctime)s | %(levelname)s | %(filename)s:%(lineno)d "
-            "| %(funcName)s() | %(message)s"
-        ),
-    )
-
+    configure_logging(args.log_file)
 
     if not os.getenv("OPENAI_API_KEY"):
         parser.error("请先设置环境变量 OPENAI_API_KEY")
@@ -222,8 +320,18 @@ def main() -> None:
         api_key=os.environ["OPENAI_API_KEY"],
         base_url=os.getenv("OPENAI_BASE_URL") or None,
     )
-    answer = run_agent(" ".join(args.question), client, args.model, args.max_steps)
+
+    if not args.question:
+        interactive_loop(client, args.model, args.max_steps)
+        return
+
+    try:
+        answer = run_agent(" ".join(args.question), client, args.model, args.max_steps)
+    except Exception:
+        logging.exception("Agent failed")
+        raise
     print(f"\nAnswer: {answer}")
+
 
 if __name__ == "__main__":
     main()

@@ -27,11 +27,12 @@
 ## 设计目标
 
 - 只支持 OpenAI Chat Completions 风格接口。
-- 一次运行只回答一个问题，不提供 REPL 交互模式。
+- 同时支持单次问题和进程内多轮对话历史。
 - 核心代码集中在 `agent.py`，便于从上到下完整阅读。
-- 记录每一步请求、OpenAI 原始响应、工具调用和工具结果。
+- 将请求、原始响应、工具调用和工具结果写入日志文件。
 - 保留最大执行步数，防止模型无限调用工具。
 - 工具实现刻意保持简单，让注意力集中在 Agent 主循环。
+
 
 
 ## 项目结构
@@ -70,67 +71,31 @@ python -m pip install -r requirements.txt
 
 ## 运行
 
-每次命令只执行一个问题：
-
 ```sh
-python agent.py "现在几点？"
-python agent.py "请计算 (123 + 456) * 2"
-python agent.py "搜索 Python 3.14 的主要变化"
-```
-
-指定模型：
-
-```sh
-python agent.py --model gpt-4o-mini "计算 2 ** 10"
-```
-
-限制最大 Agent 步数：
-
-```sh
-python agent.py --max-steps 4 "现在几点，再计算 25 * 16"
-```
-
-关闭过程日志，只显示最终答案：
-
-```sh
-python agent.py --quiet "计算 100 / 4"
+python agent.py --log-file chat.log
 ```
 
 
 ## 日志说明
 
-默认情况下，每条日志都会带上源码文件名、行号和函数名，例如：
+传入 `--log-file` 后，完整执行过程会以 UTF-8 追加写入指定文件。控制台只显示对话内容。每条日志都包含完整源码路径、调用行号和函数名：
 
 ```text
-2026-07-27 15:00:00,000 | INFO | agent.py:164 | run_agent() | OpenAI raw response:
+2026-07-30 15:00:00,000 | INFO | D:\UGit\mini-agent\agent.py:172 | run_agent() | OpenAI raw response:
 ```
 
-程序会输出以下可观测信息：
+日志包含：
 
-1. 当前 Agent 步数。
+1. 多轮会话开始、退出和历史重置。
+2. 每轮用户输入及当前历史消息数量。
+3. 本次发送给 OpenAI 的完整 `messages`。
+4. OpenAI SDK 返回的原始响应。
+5. 模型要求调用的工具名、参数和执行结果。
+6. 每轮最终回答及完成后的历史消息数量。
+7. 失败轮次的异常堆栈和历史回滚过程。
 
-2. 本次发送给 OpenAI 的完整 `messages`。
-3. OpenAI SDK 返回的原始响应。
-4. 模型要求调用的工具名和参数。
-5. Python 工具的执行结果。
-6. Agent 是否已经生成最终答案。
+如果不传 `--log-file`，程序不会输出过程日志。日志不会记录 `OPENAI_API_KEY`，但会包含完整问题、回答、工具参数及工具结果；`*.log` 已加入 `.gitignore`，仍应妥善保管或及时删除敏感日志。
 
-示意流程：
-
-```text
-Agent step 1
-OpenAI request messages: user question
-OpenAI raw response: assistant requests calculate(...)
-Tool call: calculate
-Tool result: 1694
-
-Agent step 2
-OpenAI request messages: question + tool call + tool result
-OpenAI raw response: assistant final answer
-Answer: 结果是 1694
-```
-
-日志不会输出 `OPENAI_API_KEY`，但会包含用户问题、模型回答和工具结果。处理敏感数据时应使用 `--quiet`，或者进一步调整日志策略。
 
 ## 核心实现解析
 
@@ -155,14 +120,24 @@ Answer: 结果是 1694
 TOOL_FUNCTIONS = {
     "get_current_time": get_current_time,
     "calculate": calculate,
+    "web_search": web_search,
 }
+
 ```
 
 模型返回 `calculate` 时，程序通过这个字典找到并执行真正的 Python 函数。
 
 ### 3. Agent Loop
 
-`run_agent()` 是项目核心。它维护一个 `messages` 列表，并在每一步调用：
+`run_agent()` 是项目核心。单次模式不传历史时，它会新建 `messages`；多轮模式则由 `interactive_loop()` 在会话开始时创建一次列表，并在每个用户轮次中把同一个列表传给 `run_agent()`：
+
+```python
+messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+run_agent(question, client, model, messages=messages)
+```
+
+每轮用户问题、assistant 回复、工具调用和工具结果都会原地追加，因此下一轮能够看到此前的完整对话。随后每个 Agent 步骤调用：
+
 
 ```python
 client.chat.completions.create(
@@ -178,7 +153,8 @@ client.chat.completions.create(
 ```python
 {
     "role": "tool",
-    "tool_call_id": tool_call.id,
+    "tool_call_id": tool_call["id"],
+
     "content": result,
 }
 ```
@@ -216,22 +192,23 @@ Schema 名称、注册表名称和函数参数必须保持一致。
 
 ## 与生产级 Agent 的差距
 
-本项目刻意保持教学性质，没有实现：
-
+本项目刻意保持教学性质，多轮历史只保存在当前进程内，尚未实现：
 
 1. 流式输出
-2. 多轮对话历史
+2. 跨进程会话持久化与恢复
 3. 上下文压缩
 4. 并行工具调用
 
 这些能力很重要，但不属于理解 Agent 最小循环所必需的部分。
 
+
 ## 安全说明
 
 - 不要将 API Key 写入 `agent.py` 或提交到 Git。
+- `--log-file` 会保存完整对话、模型响应和工具结果，不要共享包含敏感信息的日志。
 - `calculate()` 为了教学简洁性使用了受限命名空间的 `eval()`，仍不应处理不可信输入或用于生产环境。
-
 - 接入文件、Shell、数据库或网络工具时，需要额外增加权限控制、参数验证、超时和隔离机制。
+
 - OpenAI API 调用可能产生费用，请关注所选模型和账户用量。
 
 ## 开源协议
