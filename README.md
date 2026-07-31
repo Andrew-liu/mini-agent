@@ -17,11 +17,12 @@
 ```text
 用户问题
   -> 调用 OpenAI
-  -> 模型决定是否调用工具
-  -> Python 执行工具
-  -> 将工具结果回填给模型
+  -> 模型一次返回一个或多个工具调用
+  -> Python 并行执行同一批工具
+  -> 按 tool_call_id 回填全部结果
   -> 再次调用 OpenAI
   -> 模型返回最终答案
+
 ```
 
 ## 设计目标
@@ -30,8 +31,10 @@
 - 一次运行只回答一个问题，不提供 REPL 交互模式。
 - 核心代码集中在 `agent.py`，便于从上到下完整阅读。
 - 记录每一步请求、OpenAI 原始响应、工具调用和工具结果。
+- 使用有上限的线程池并行执行同一轮中的多个独立工具调用。
 - 保留最大执行步数，防止模型无限调用工具。
 - 工具实现刻意保持简单，让注意力集中在 Agent 主循环。
+
 
 
 ## 项目结构
@@ -70,31 +73,15 @@ python -m pip install -r requirements.txt
 
 ## 运行
 
-每次命令只执行一个问题：
+使用三种相互独立的工具更容易观察同一批并行执行：
 
 ```sh
-python agent.py "现在几点？"
-python agent.py "请计算 (123 + 456) * 2"
-python agent.py "搜索 Python 3.14 的主要变化"
+python agent.py --max-parallel-tools 3 "必须在第一个 assistant 响应中一次性发出以下 3 个相互独立的工具调用，不要等待任何结果：调用 get_current_time 获取时间；调用 calculate 计算 123+456；调用 web_search 搜索 Python 3.14。收到全部结果后再统一回答。"
 ```
 
-指定模型：
+`--max-parallel-tools` 只控制 Python 收到一批 `tool_calls` 后的执行并发数，`parallel_tool_calls=True` 也只是允许模型批量返回，并不能强制模型生成多个调用。是否出现 `calls=3 workers=3` 仍取决于所用模型和兼容接口；如果模型只返回一个调用，日志就会显示 `calls=1 workers=1`，这不是线程池没有并行，而是本轮没有更多任务可并行。
 
-```sh
-python agent.py --model gpt-4o-mini "计算 2 ** 10"
-```
 
-限制最大 Agent 步数：
-
-```sh
-python agent.py --max-steps 4 "现在几点，再计算 25 * 16"
-```
-
-关闭过程日志，只显示最终答案：
-
-```sh
-python agent.py --quiet "计算 100 / 4"
-```
 
 
 ## 日志说明
@@ -111,9 +98,10 @@ python agent.py --quiet "计算 100 / 4"
 
 2. 本次发送给 OpenAI 的完整 `messages`。
 3. OpenAI SDK 返回的原始响应。
-4. 模型要求调用的工具名和参数。
-5. Python 工具的执行结果。
+4. 并行工具批次的调用数量、工作线程数和总耗时。
+5. 每个工具的 `tool_call_id`、参数、结果和各自耗时。
 6. Agent 是否已经生成最终答案。
+
 
 示意流程：
 
@@ -155,7 +143,9 @@ Answer: 结果是 1694
 TOOL_FUNCTIONS = {
     "get_current_time": get_current_time,
     "calculate": calculate,
+    "web_search": web_search,
 }
+
 ```
 
 模型返回 `calculate` 时，程序通过这个字典找到并执行真正的 Python 函数。
@@ -170,28 +160,43 @@ client.chat.completions.create(
     messages=messages,
     tools=TOOL_SCHEMAS,
     tool_choice="auto",
+    parallel_tool_calls=True,
 )
+
 ```
 
-如果响应中没有 `tool_calls`，模型的文本就是最终答案。如果存在 `tool_calls`，程序执行工具，并追加一条 `role="tool"` 的消息：
+如果响应中没有 `tool_calls`，模型的文本就是最终答案。如果同一轮存在多个 `tool_calls`，`execute_tool_calls()` 会使用 `ThreadPoolExecutor` 同时执行它们：
+
+```python
+with ThreadPoolExecutor(max_workers=worker_count) as executor:
+    results = list(executor.map(execute_tool_call, tool_calls))
+```
+
+`executor.map()` 并发执行任务，但按输入顺序返回结果。每条结果仍通过自己的 `tool_call_id` 与请求对应：
 
 ```python
 {
     "role": "tool",
-    "tool_call_id": tool_call.id,
+    "tool_call_id": tool_call["id"],
     "content": result,
 }
 ```
 
-下一次请求会携带完整历史，因此模型能看到工具执行结果并继续回答。
+所有结果回填后，下一次请求会携带完整历史，因此模型可以汇总回答。
+
 
 ### 4. 为什么需要 `tool_call_id`
 
 一次响应可能包含多个工具调用。`tool_call_id` 用于准确关联模型发出的工具请求和 Python 返回的工具结果。
 
-### 5. 为什么需要 `max_steps`
+### 5. 为什么需要并发上限
+
+`--max-parallel-tools` 控制线程池大小，默认最多同时执行 4 个工具。即使模型一次返回很多调用，也不会无限创建线程。工具内部异常会被转换成普通工具结果，不影响同批次中的其他工具。
+
+### 6. 为什么需要 `max_steps`
 
 模型可能持续或重复调用工具。`max_steps` 给循环设置明确上限，避免程序无限运行。默认最多执行 8 轮。
+
 
 ## 如何添加新工具
 
@@ -222,7 +227,8 @@ Schema 名称、注册表名称和函数参数必须保持一致。
 1. 流式输出
 2. 多轮对话历史
 3. 上下文压缩
-4. 并行工具调用
+4. 工具依赖分析、读写冲突检测和独占工具调度
+
 
 这些能力很重要，但不属于理解 Agent 最小循环所必需的部分。
 

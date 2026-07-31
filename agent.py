@@ -10,9 +10,12 @@ import argparse
 import json
 import logging
 import os
+import time
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable
+
 
 from ddgs import DDGS
 from openai import OpenAI
@@ -20,8 +23,12 @@ from openai import OpenAI
 
 SYSTEM_PROMPT = (
     "You are a helpful assistant. Use tools when they can improve accuracy. "
-    "After receiving tool results, answer the user's question clearly."
+    "When a request needs multiple independent tool calls, emit all of those "
+    "tool calls together in one assistant response before waiting for results. "
+    "Do not serialize independent calls. After receiving all tool results, "
+    "answer the user's question clearly."
 )
+
 
 # 模型看到的是 JSON Schema，而不是下面的 Python 函数本身。
 TOOL_SCHEMAS = [
@@ -37,7 +44,12 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "calculate",
-            "description": "Calculate a basic arithmetic expression.",
+            "description": (
+                "Calculate one arithmetic expression. When the user requests multiple "
+                "independent calculations, call this function once per expression and "
+                "return all calls together in the same assistant response."
+            ),
+
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -105,7 +117,99 @@ def execute_tool(name: str, arguments_json: str) -> str:
     except Exception as exc:
         return f"Tool error: {type(exc).__name__}: {exc}"
 
+
+def normalize_tool_calls(raw_tool_calls: list[Any]) -> list[dict[str, Any]]:
+    """规范化兼容接口的工具调用，保证每个调用都有可关联的 ID 和函数字段。"""
+    normalized: list[dict[str, Any]] = []
+    for index, raw_call in enumerate(raw_tool_calls):
+        call = raw_call if isinstance(raw_call, dict) else {}
+        function_value = call.get("function")
+        function = function_value if isinstance(function_value, dict) else {}
+        arguments = function.get("arguments", "{}")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+
+        normalized.append(
+            {
+                "id": str(call.get("id") or f"generated_tool_call_{index}"),
+                "type": "function",
+                "function": {
+                    "name": str(function.get("name") or ""),
+                    "arguments": arguments,
+                },
+            }
+        )
+    return normalized
+
+
+def execute_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
+    """执行一个工具调用，并构造可直接回填给模型的 tool 消息。"""
+    call_id = tool_call["id"]
+    name = tool_call["function"]["name"]
+    arguments = tool_call["function"]["arguments"]
+    started = time.perf_counter()
+    logging.info(
+        "Tool started: id=%s name=%s arguments=%s",
+        call_id,
+        name,
+        arguments,
+    )
+    result = execute_tool(name, arguments)
+    logging.info(
+        "Tool finished: id=%s name=%s elapsed=%.3fs result=%s",
+        call_id,
+        name,
+        time.perf_counter() - started,
+        result,
+    )
+    return {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": result,
+    }
+
+
+def execute_tool_calls(
+
+    tool_calls: list[dict[str, Any]],
+    max_parallel_tools: int = 4,
+) -> list[dict[str, Any]]:
+    """并行执行一批独立工具，并按模型给出的顺序返回结果。"""
+    if not tool_calls:
+        return []
+    if max_parallel_tools < 1:
+        raise ValueError("max_parallel_tools 必须大于 0")
+
+    worker_count = min(len(tool_calls), max_parallel_tools)
+
+    started = time.perf_counter()
+    logging.info(
+        "Tool batch started: calls=%d workers=%d",
+        len(tool_calls),
+        worker_count,
+    )
+
+    if len(tool_calls) == 1:
+        results = [execute_tool_call(tool_calls[0])]
+    else:
+        with ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="mini-agent-tool",
+        ) as executor:
+            # map 会并发执行，但按输入顺序返回，确保 tool_call_id 回填稳定。
+            results = list(executor.map(execute_tool_call, tool_calls))
+
+
+    logging.info(
+        "Tool batch finished: calls=%d elapsed=%.3fs",
+        len(tool_calls),
+        time.perf_counter() - started,
+    )
+    return results
+
+
 def _response_dict(response: Any) -> dict[str, Any]:
+
     """把官方 SDK 对象或兼容接口返回的 JSON 字符串统一转换为字典。"""
     if hasattr(response, "model_dump"):
         return response.model_dump()
@@ -138,8 +242,15 @@ def _assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> str:
-    """运行最小 Agent 循环，直到模型返回普通文本或达到最大步数。"""
+def run_agent(
+    question: str,
+    client: OpenAI,
+    model: str,
+    max_steps: int = 8,
+    max_parallel_tools: int = 4,
+) -> str:
+    """运行 Agent 循环，并行执行模型在同一轮返回的多个工具调用。"""
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
@@ -154,7 +265,9 @@ def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> 
             messages=messages,
             tools=TOOL_SCHEMAS,
             tool_choice="auto",
+            parallel_tool_calls=True,
         )
+
 
         # 官方 SDK 返回对象，部分兼容接口则可能返回 JSON 字符串，统一转为字典。
         payload = _response_dict(response)
@@ -168,30 +281,26 @@ def run_agent(question: str, client: OpenAI, model: str, max_steps: int = 8) -> 
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError("接口响应缺少 choices[0].message，可能不兼容 OpenAI 格式") from exc
 
+        raw_tool_calls = message.get("tool_calls") or []
+        tool_calls = normalize_tool_calls(raw_tool_calls)
+        if tool_calls:
+            message = dict(message)
+            message["tool_calls"] = tool_calls
         messages.append(_assistant_message(message))
-        tool_calls = message.get("tool_calls") or []
 
         if not tool_calls:
+
             answer = message.get("content") or ""
             logging.info("Agent finished without another tool call.")
             return answer
 
-        for tool_call in tool_calls:
-            name = tool_call["function"]["name"]
-            arguments = tool_call["function"]["arguments"]
-            logging.info("Tool call: name=%s arguments=%s", name, arguments)
-
-            result = execute_tool(name, arguments)
-            logging.info("Tool result: name=%s result=%s", name, result)
-
-            # tool_call_id 让模型知道该结果对应哪一次工具请求。
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call["id"],
-                    "content": result,
-                }
+        messages.extend(
+            execute_tool_calls(
+                tool_calls,
+                max_parallel_tools=max_parallel_tools,
             )
+        )
+
 
 
     raise RuntimeError(f"Agent 在 {max_steps} 步内没有完成任务")
@@ -201,7 +310,15 @@ def main() -> None:
     parser.add_argument("question", nargs="+", help="本次运行要回答的问题")
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
     parser.add_argument("--max-steps", type=int, default=8)
+    parser.add_argument(
+        "--max-parallel-tools",
+        type=int,
+        default=4,
+        metavar="COUNT",
+        help="同一批工具调用的最大并行数，默认 4",
+    )
     parser.add_argument("--quiet", action="store_true", help="关闭过程日志，只输出答案")
+
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -217,12 +334,21 @@ def main() -> None:
         parser.error("请先设置环境变量 OPENAI_API_KEY")
     if args.max_steps < 1:
         parser.error("--max-steps 必须大于 0")
+    if args.max_parallel_tools < 1:
+        parser.error("--max-parallel-tools 必须大于 0")
 
     client = OpenAI(
         api_key=os.environ["OPENAI_API_KEY"],
         base_url=os.getenv("OPENAI_BASE_URL") or None,
     )
-    answer = run_agent(" ".join(args.question), client, args.model, args.max_steps)
+    answer = run_agent(
+        " ".join(args.question),
+        client,
+        args.model,
+        args.max_steps,
+        max_parallel_tools=args.max_parallel_tools,
+    )
+
     print(f"\nAnswer: {answer}")
 
 if __name__ == "__main__":
